@@ -23,12 +23,13 @@ create table if not exists public.documents (
     upload_date timestamptz not null default now(),
     processing_status text not null check (processing_status in ('uploading', 'processing', 'ready', 'failed')),
     document_hash text not null,
+    extraction_metadata jsonb not null default '{}'::jsonb,
     unique (user_id, document_hash)
 );
 
 create index if not exists idx_documents_user_id on public.documents(user_id);
 
--- 3. Document Chunks
+-- 3. Document Chunks (with pgvector + PostgreSQL Full-Text Search)
 create table if not exists public.document_chunks (
     id uuid primary key default gen_random_uuid(),
     user_id uuid not null references auth.users(id) on delete cascade,
@@ -38,10 +39,12 @@ create table if not exists public.document_chunks (
     embedding vector(3072),
     page_number int not null default 1,
     extraction_method text not null default 'native',
-    metadata jsonb not null default '{}'::jsonb
+    metadata jsonb not null default '{}'::jsonb,
+    fts tsvector generated always as (to_tsvector('english', content)) stored
 );
 
 create index if not exists idx_chunks_user_doc on public.document_chunks(user_id, document_id);
+create index if not exists idx_chunks_fts on public.document_chunks using gin(fts);
 
 -- 4. Conversations
 create table if not exists public.conversations (
@@ -54,14 +57,15 @@ create table if not exists public.conversations (
 
 create index if not exists idx_conversations_user_id on public.conversations(user_id);
 
--- 5. Messages
+-- 5. Messages (with persisted answer_quality_metrics)
 create table if not exists public.messages (
     id uuid primary key default gen_random_uuid(),
     user_id uuid not null references auth.users(id) on delete cascade,
     conversation_id uuid not null references public.conversations(id) on delete cascade,
     role text not null check (role in ('user', 'assistant', 'system')),
     content text not null,
-    timestamp timestamptz not null default now()
+    timestamp timestamptz not null default now(),
+    answer_quality_metrics jsonb not null default '{}'::jsonb
 );
 
 create index if not exists idx_messages_conv_id on public.messages(conversation_id);
@@ -107,9 +111,6 @@ create policy "Users manage own memories" on public.conversation_memories
 -- SUPABASE STORAGE POLICIES (Bucket: intellidoc-pdfs)
 -- Path format: users/{user_id}/documents/{document_id}/original.pdf
 -- ============================================================================
--- insert into storage.buckets (id, name, public) values ('intellidoc-pdfs', 'intellidoc-pdfs', false)
--- on conflict (id) do nothing;
-
 create policy "Users upload own PDFs" on storage.objects
     for insert to authenticated
     with check (bucket_id = 'intellidoc-pdfs' and (storage.foldername(name))[1] = 'users' and (storage.foldername(name))[2] = auth.uid()::text);

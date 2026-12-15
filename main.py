@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import streamlit as st
-from langchain.messages import HumanMessage
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-from agents.agent import build_intellidoc_agent
 from auth.authentication import AuthService
 from auth.authorization import require_authenticated_user
 from config import config
@@ -19,8 +17,8 @@ from library.document_manager import (
 from library.storage_manager import StorageManager
 from memory.conversation_manager import ConversationMemoryManager
 from memory.summarizer import summarize_conversation
-from retrieval.context_builder import rewrite_query, validate_citations
-from retrieval.hybrid_search import HybridRetriever, RetrievedChunk
+from retrieval.fast_rag import run_fast_rag
+from retrieval.hybrid_search import HybridRetriever
 
 
 def apply_dashboard_theme() -> None:
@@ -265,6 +263,18 @@ def main() -> None:
     for msg in messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            qm = msg.get("answer_quality_metrics") or {}
+            if msg["role"] == "assistant" and qm:
+                with st.expander(f"📊 Answer Quality: {qm.get('overall_quality', 0)}%"):
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("Evidence", f"{qm.get('evidence_confidence', 0)}%")
+                    c2.metric("Relevance", f"{qm.get('question_relevance', 0)}%")
+                    c3.metric("Citations", f"{qm.get('citation_coverage', 0)}%")
+                    c4.metric("Overall", f"{qm.get('overall_quality', 0)}%")
+
+    answer_depth = st.sidebar.selectbox(
+        "Answer Depth", ["Balanced", "Concise", "Detailed"], index=0
+    )
 
     question = st.chat_input(
         "Ask a question about your selected documents",
@@ -278,55 +288,42 @@ def main() -> None:
         with st.chat_message("user"):
             st.markdown(question)
 
+        quality_metrics = {}
         with st.chat_message("assistant"):
             with st.spinner("Searching, analyzing, and verifying citations..."):
                 try:
                     mem_ctx = memory_mgr.build_memory_context(question, messages, summary=summary)
-                    standalone_query = rewrite_query(question, mem_ctx["recent_turns"])
-
                     user_chunks = repo.get_user_chunks(user_id, document_ids=selected_doc_ids)
                     retriever = HybridRetriever(
                         chunks=user_chunks,
                         embed_fn=embeddings.embed_query if embeddings else None,
                     )
-                    retrieved_sink: list[RetrievedChunk] = []
-                    agent = build_intellidoc_agent(
+                    rag_res = run_fast_rag(
+                        question=question,
                         retriever=retriever,
                         user_id=user_id,
                         document_ids=selected_doc_ids,
-                        retrieved_sink=retrieved_sink,
+                        recent_turns=mem_ctx["recent_turns"],
+                        summary=mem_ctx["summary"],
+                        answer_depth=answer_depth,
                     )
-
-                    context_prefix = ""
-                    if mem_ctx["summary"]:
-                        context_prefix += f"Conversation Summary:\n{mem_ctx['summary']}\n\n"
-                    if mem_ctx["recent_turns"]:
-                        recent_str = "\n".join(
-                            f"{m['role'].capitalize()}: {m['content']}"
-                            for m in mem_ctx["recent_turns"][-4:]
-                        )
-                        context_prefix += f"Recent Conversation:\n{recent_str}\n\n"
-
-                    prompt_msg = (
-                        f"{context_prefix}"
-                        f"Standalone Search Query: {standalone_query}\n"
-                        f"User Question: {question}"
-                    )
-                    result = agent.invoke({"messages": [HumanMessage(content=prompt_msg)]})
-                    answer = final_text(result)
-
-                    cit_check = validate_citations(answer, retrieved_sink)
-                    if not cit_check["is_valid"]:
-                        answer += (
-                            "\n\n> ⚠️ *Note: Some citations could not be verified against "
-                            "retrieved chunk metadata.*"
-                        )
+                    answer = rag_res["answer"]
+                    quality_metrics = rag_res["quality_metrics"]
                 except Exception as exc:
                     answer = f"I couldn't answer that question: {exc}"
 
             st.markdown(answer)
+            if quality_metrics:
+                with st.expander(f"📊 Answer Quality: {quality_metrics.get('overall_quality', 0)}%"):
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("Evidence", f"{quality_metrics.get('evidence_confidence', 0)}%")
+                    c2.metric("Relevance", f"{quality_metrics.get('question_relevance', 0)}%")
+                    c3.metric("Citations", f"{quality_metrics.get('citation_coverage', 0)}%")
+                    c4.metric("Overall", f"{quality_metrics.get('overall_quality', 0)}%")
 
-        repo.add_message(user_id, conv_id, "assistant", answer)
+        repo.add_message(
+            user_id, conv_id, "assistant", answer, answer_quality_metrics=quality_metrics
+        )
         if len(messages) + 2 >= config.summary_trigger_turns:
             new_summary = summarize_conversation(summary, messages[-6:] + [{"role": "user", "content": question}, {"role": "assistant", "content": answer}])
             repo.upsert_memory_summary(user_id, conv_id, new_summary)

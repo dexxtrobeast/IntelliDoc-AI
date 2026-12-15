@@ -135,18 +135,44 @@ def test_real_pdf_ingestion():
         assert res.chunks[0]["extraction_method"] == "native"
 
 
-def test_auth_validation():
-    auth = AuthService()
+def test_auth_validation(tmp_path):
+    db = tmp_path / "auth.db"
+    auth = AuthService(local_db_path=db)
+
+    # Login before signup must fail
+    unreg = auth.login("nobody@example.com", "password123")
+    assert unreg.success is False
+    assert "sign up" in (unreg.error or "").lower()
+
+    # Invalid signup
     bad = auth.signup("Test", "invalid-email", "123", "123")
     assert bad.success is False
+
+    # Successful signup
     ok = auth.signup("Test User", "test@example.com", "password123", "password123")
     assert ok.success is True
     assert ok.user_id is not None
 
+    # Duplicate signup fails
+    dup = auth.signup("Test User", "test@example.com", "password123", "password123")
+    assert dup.success is False
 
-def test_multi_user_isolation_and_library_capacity():
-    repo = DataRepository()
-    storage = StorageManager()
+    # Wrong password fails
+    wrong = auth.login("test@example.com", "wrongpass")
+    assert wrong.success is False
+
+    # Persists across restart (new AuthService instance)
+    auth2 = AuthService(local_db_path=db)
+    logged_in = auth2.login("test@example.com", "password123")
+    assert logged_in.success is True
+    assert logged_in.user_id == ok.user_id
+
+
+def test_multi_user_isolation_and_library_capacity(tmp_path):
+    db = tmp_path / "lib.db"
+    storage_dir = tmp_path / "storage"
+    repo = DataRepository(local_db_path=db)
+    storage = StorageManager(local_root=storage_dir)
     mgr = DocumentManager(repo=repo, storage=storage, max_pdfs=2)
 
     # User A uploads 1st PDF, duplicate rejected, then reaches capacity
@@ -203,3 +229,42 @@ def test_rag_evaluation_harness():
         retriever.search("photovoltaic", user_id="u1", top_k=1),
     )
     assert cit["citation_accuracy"] == 1.0
+
+
+def test_persistence_across_restart_and_fast_rag(tmp_path):
+    from unittest.mock import MagicMock
+    from retrieval.fast_rag import run_fast_rag
+
+    db = tmp_path / "persist.db"
+    storage_dir = tmp_path / "storage"
+
+    # Session 1: Upload PDF
+    repo1 = DataRepository(local_db_path=db)
+    storage1 = StorageManager(local_root=storage_dir)
+    mgr1 = DocumentManager(repo=repo1, storage=storage1)
+    doc, _ = mgr1.upload_and_ingest(
+        "user-1", "solar.pdf", _sample_pdf_bytes("Photovoltaic cells convert sunlight into electricity.")
+    )
+
+    # Session 2: Simulate app restart with fresh repository
+    repo2 = DataRepository(local_db_path=db)
+    docs = repo2.list_documents("user-1")
+    assert len(docs) == 1
+    assert docs[0]["id"] == doc["id"]
+
+    chunks = repo2.get_user_chunks("user-1", document_ids=[doc["id"]])
+    assert len(chunks) >= 1
+
+    mock_llm = MagicMock()
+    mock_llm.invoke.return_value = MagicMock(
+        content="Photovoltaic cells convert sunlight into electricity [Source: solar.pdf, Page 1]."
+    )
+    res = run_fast_rag(
+        question="How do photovoltaic cells work?",
+        retriever=HybridRetriever(chunks=chunks),
+        user_id="user-1",
+        document_ids=[doc["id"]],
+        llm=mock_llm,
+    )
+    assert res["quality_metrics"]["overall_quality"] > 50
+    assert res["latency_ms"]["total_ms"] >= 0
