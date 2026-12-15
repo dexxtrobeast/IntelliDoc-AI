@@ -149,13 +149,14 @@ def test_multi_user_isolation_and_library_capacity():
     storage = StorageManager()
     mgr = DocumentManager(repo=repo, storage=storage, max_pdfs=2)
 
-    # User A uploads 2 PDFs (reaches capacity)
-    mgr.upload_and_ingest("user-a", "a1.pdf", _sample_pdf_bytes("Document A1 content"))
-    mgr.upload_and_ingest("user-a", "a2.pdf", _sample_pdf_bytes("Document A2 content"))
+    # User A uploads 1st PDF, duplicate rejected, then reaches capacity
+    a1_bytes = _sample_pdf_bytes("Document A1 content")
+    mgr.upload_and_ingest("user-a", "a1.pdf", a1_bytes)
 
-    # Duplicate rejected
     with pytest.raises(DuplicateDocumentError):
-        mgr.upload_and_ingest("user-a", "a1_copy.pdf", _sample_pdf_bytes("Document A1 content"))
+        mgr.upload_and_ingest("user-a", "a1_copy.pdf", a1_bytes)
+
+    mgr.upload_and_ingest("user-a", "a2.pdf", _sample_pdf_bytes("Document A2 content"))
 
     # Capacity enforced
     with pytest.raises(CapacityExceededError):
