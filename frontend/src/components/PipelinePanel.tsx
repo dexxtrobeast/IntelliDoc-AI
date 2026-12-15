@@ -1,103 +1,122 @@
 "use client";
 
-import { useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { ChevronDown, Cpu, FileText, Sparkles } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { FileText, Timer } from "lucide-react";
 import type { SourceSnippet } from "@/lib/api";
+import { cx } from "@/lib/format";
 
-export function PipelinePanel({
-  latency,
-  sources,
-}: {
-  latency?: Record<string, number>;
-  sources?: SourceSnippet[];
-}) {
-  const [open, setOpen] = useState(false);
+function ms(value?: number): string {
+  if (value === undefined || value === null || Number.isNaN(value)) return "—";
+  if (value >= 1000) return `${(value / 1000).toFixed(2)} s`;
+  return `${Math.round(value)} ms`;
+}
 
-  if (!latency && (!sources || sources.length === 0)) return null;
+/**
+ * Real per-stage timings returned by the RAG pipeline (`latency_ms`).
+ * Nothing is estimated or animated — missing stages are shown as "—".
+ */
+export function PipelinePanel({ latency }: { latency?: Record<string, number> }) {
+  if (!latency || Object.keys(latency).length === 0) return null;
 
   const stages = [
-    { name: "Query Rewrite", ms: latency?.query_rewrite_ms },
-    { name: "Hybrid Retrieval", ms: latency?.retrieval_ms },
-    { name: "Reranking", ms: latency?.rerank_ms },
-    { name: "Context", ms: latency?.context_ms },
-    { name: "Gemini", ms: latency?.generation_ms },
+    { name: "Query rewrite", value: latency.query_rewrite_ms },
+    { name: "Hybrid retrieval", value: latency.retrieval_ms },
+    { name: "Reranking", value: latency.rerank_ms },
+    { name: "Context preparation", value: latency.context_ms },
+    { name: "Answer generation", value: latency.generation_ms },
   ];
 
   return (
-    <div className="mt-2.5">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex items-center gap-2 text-[11px] font-medium text-zinc-400 hover:text-emerald-400 transition-colors"
-      >
-        <Cpu className="h-3.5 w-3.5" />
-        <span>
-          Intelligence Pipeline
-          {latency?.total_ms !== undefined ? ` · ${Math.round(latency.total_ms)} ms` : ""}
-          {sources && sources.length > 0 ? ` · ${sources.length} sources` : ""}
+    <div className="w-full max-w-xl rounded-xl border border-line bg-surface p-4">
+      <div className="mb-2.5 flex items-center justify-between gap-3">
+        <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
+          <Timer className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
+          Processing details
         </span>
-        <ChevronDown
-          className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`}
-        />
-      </button>
+        <span className="text-[11.5px] tabular-nums text-muted">
+          Total <span className="font-medium text-ink">{ms(latency.total_ms)}</span>
+        </span>
+      </div>
 
-      <AnimatePresence>
-        {open && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            className="overflow-hidden"
+      <dl className="divide-y divide-line">
+        {stages.map((s) => (
+          <div key={s.name} className="flex items-center justify-between gap-4 py-1.5 text-[12.5px]">
+            <dt className="text-muted">{s.name}</dt>
+            <dd className="font-mono text-[11.5px] tabular-nums text-ink">{ms(s.value)}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-2.5 text-[11px] leading-relaxed text-faint">
+        Timings measured by the retrieval pipeline for this response.
+      </p>
+    </div>
+  );
+}
+
+/**
+ * Retrieved evidence chunks. When `focusKey` matches a chunk (`source::page`) it is
+ * highlighted and scrolled into view — used by inline citation clicks.
+ */
+export function SourcesPanel({
+  sources,
+  focusKey,
+}: {
+  sources: SourceSnippet[];
+  focusKey?: string | null;
+}) {
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!focusKey || !listRef.current) return;
+    const el = listRef.current.querySelector<HTMLElement>(`[data-source-key="${CSS.escape(focusKey)}"]`);
+    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [focusKey]);
+
+  if (sources.length === 0) {
+    return (
+      <div className="w-full max-w-xl rounded-xl border border-dashed border-line bg-surface p-4 text-[12.5px] text-muted">
+        No evidence chunks were returned for this response.
+      </div>
+    );
+  }
+
+  return (
+    <div ref={listRef} className="w-full max-w-xl space-y-2">
+      <p className="px-0.5 text-[11.5px] text-faint">
+        {sources.length} retrieved {sources.length === 1 ? "passage" : "passages"} · ranked by the
+        reranker
+      </p>
+      {sources.map((src, i) => {
+        const key = `${src.source}::${src.page_number}`;
+        const active = focusKey === key;
+        return (
+          <div
+            key={src.chunk_id || `${key}-${i}`}
+            data-source-key={key}
+            className={cx(
+              "rounded-xl border p-3.5 transition-colors duration-200",
+              active ? "border-accent/50 bg-accent-soft" : "border-line bg-surface hover:border-line-strong"
+            )}
           >
-            <div className="mt-2 rounded-xl border border-zinc-800/80 bg-zinc-950/60 p-3 space-y-3">
-              {latency && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  {stages.map((s, idx) => (
-                    <div key={s.name} className="flex items-center gap-1.5">
-                      <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-zinc-300">
-                        {s.name}{" "}
-                        <span className="text-emerald-400 tabular-nums">
-                          {s.ms !== undefined ? `${Math.round(s.ms)}ms` : "—"}
-                        </span>
-                      </span>
-                      {idx < stages.length - 1 && <span className="text-zinc-600">→</span>}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {sources && sources.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-                    <Sparkles className="h-3 w-3 text-emerald-400" />
-                    <span>Retrieved Evidence Chunks</span>
-                  </div>
-                  <div className="grid gap-1.5 sm:grid-cols-2">
-                    {sources.map((src) => (
-                      <div
-                        key={src.chunk_id}
-                        className="rounded-lg border border-zinc-800/70 bg-zinc-900/60 p-2 text-[11px]"
-                      >
-                        <div className="flex items-center justify-between text-zinc-300 font-medium mb-1">
-                          <span className="flex items-center gap-1 truncate">
-                            <FileText className="h-3 w-3 text-emerald-400 shrink-0" />
-                            {src.source} · p.{src.page_number}
-                          </span>
-                          <span className="text-[10px] uppercase text-zinc-500">
-                            {src.extraction_method}
-                          </span>
-                        </div>
-                        <p className="text-zinc-400 line-clamp-2">{src.snippet}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-surface2 font-mono text-[10.5px] text-muted">
+                  {i + 1}
+                </span>
+                <FileText className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
+                <span className="truncate text-[12.5px] font-medium text-ink" title={src.source}>
+                  {src.source}
+                </span>
+                <span className="shrink-0 text-[12px] text-muted">· p.{src.page_number}</span>
+              </div>
+              <span className="shrink-0 rounded-md border border-line px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-faint">
+                {src.extraction_method}
+              </span>
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <p className="mt-2 text-[12.5px] leading-relaxed text-muted">{src.snippet}…</p>
+          </div>
+        );
+      })}
     </div>
   );
 }

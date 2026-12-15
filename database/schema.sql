@@ -79,10 +79,25 @@ create table if not exists public.conversation_memories (
     updated_at timestamptz not null default now()
 );
 
+-- 7. Message Feedback (thumbs up / down on assistant replies)
+create table if not exists public.message_feedback (
+    message_id uuid primary key references public.messages(id) on delete cascade,
+    user_id uuid not null references auth.users(id) on delete cascade,
+    conversation_id uuid not null references public.conversations(id) on delete cascade,
+    rating text not null check (rating in ('up', 'down')),
+    updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_message_feedback_conv on public.message_feedback(conversation_id);
+
 -- ============================================================================
 -- ROW LEVEL SECURITY (RLS)
 -- ============================================================================
 alter table public.profiles enable row level security;
+alter table public.message_feedback enable row level security;
+
+create policy "Users manage own message feedback" on public.message_feedback
+    for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
 alter table public.documents enable row level security;
 alter table public.document_chunks enable row level security;
 alter table public.conversations enable row level security;

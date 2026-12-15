@@ -1,95 +1,223 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import {
-  Check,
-  Command,
-  Copy,
-  FileText,
-  LayoutGrid,
-  List,
-  LogOut,
-  Menu,
-  MessageSquare,
-  Plus,
-  Search,
-  Send,
-  Sparkles,
-  Trash2,
-  Upload,
-  X,
-} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { FileText, FolderOpen, Menu, MessageSquare, Moon, Sun } from "lucide-react";
+import { ChatView } from "@/components/ChatView";
+import { CommandPalette } from "@/components/CommandPalette";
+import type { AnswerDepth } from "@/components/Composer";
+import { DocumentPreviewModal } from "@/components/DocumentPreviewModal";
+import { LibraryView } from "@/components/LibraryView";
+import { SettingsModal } from "@/components/SettingsModal";
+import { SIDEBAR_WIDTH, SidebarContent } from "@/components/Sidebar";
+import { useTheme } from "@/components/ThemeProvider";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { useToast } from "@/components/ui/Toast";
 import {
   api,
   type AuthUser,
   type ChatMessage,
   type ConversationItem,
   type DocumentItem,
+  type FeedbackRating,
 } from "@/lib/api";
-import { QualityMeter } from "@/components/QualityMeter";
-import { PipelinePanel } from "@/components/PipelinePanel";
+import { cx, titleFromQuestion } from "@/lib/format";
 
-export function Workspace({
-  user,
-  onLogout,
-}: {
-  user: AuthUser;
-  onLogout: () => void;
-}) {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+const EASE = [0.22, 1, 0.36, 1] as const;
+const DEFAULT_TITLE = "New Conversation";
+
+type View = "chat" | "library";
+
+type ConfirmState =
+  | { kind: "doc"; doc: DocumentItem }
+  | { kind: "conv"; conv: ConversationItem }
+  | null;
+
+type ChatMode =
+  | { kind: "send"; tempUserId: string; firstMessage: boolean }
+  | { kind: "regenerate"; replaceIndex: number; oldAssistantId?: string }
+  | { kind: "retry" };
+
+function errorMessage(err: unknown, fallback = "Request failed. Please try again."): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+export function Workspace({ user, onLogout }: { user: AuthUser; onLogout: () => void }) {
+  const { toast } = useToast();
+  const { theme, toggleTheme } = useTheme();
+  const reduce = useReducedMotion();
+
+  /* ------------------------------ layout ------------------------------ */
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      return localStorage.getItem("intellidoc-sidebar") !== "closed";
+    } catch {
+      return true;
+    }
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [view, setView] = useState<View>("chat");
+
+  /* ----------------------------- documents ---------------------------- */
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [maxPdfs, setMaxPdfs] = useState(10);
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
-  const [docSearch, setDocSearch] = useState("");
-  const [docView, setDocView] = useState<"list" | "grid">("list");
   const [uploading, setUploading] = useState(false);
+  const [uploadFileName, setUploadFileName] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
+  const selectionInitialized = useRef(false);
 
+  /* --------------------------- conversations -------------------------- */
   const [convs, setConvs] = useState<ConversationItem[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  /** Conversation id whose transcript + feedback are currently loaded. */
+  const [loadedConvId, setLoadedConvId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<Record<string, FeedbackRating>>({});
+  const messagesLoading = !!activeConvId && loadedConvId !== activeConvId;
+
+  /* -------------------------------- chat ------------------------------ */
   const [question, setQuestion] = useState("");
-  const [sending, setSending] = useState(false);
-  const [answerDepth, setAnswerDepth] = useState<"Balanced" | "Concise" | "Detailed">("Balanced");
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
-
-  const [cmdOpen, setCmdOpen] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const chatEndRef = useRef<HTMLDivElement>(null);
-
-  const refreshData = useCallback(async () => {
-    const [dRes, cRes] = await Promise.all([api.listDocuments(user), api.listConversations(user)]);
-    setDocs(dRes.documents);
-    setMaxPdfs(dRes.max_pdfs);
-    setSelectedDocIds((prev) =>
-      prev.length > 0 ? prev.filter((id) => dRes.documents.some((d) => d.id === id)) : dRes.documents.map((d) => d.id)
-    );
-    let convList = cRes.conversations;
-    if (convList.length === 0) {
-      const created = await api.createConversation(user, "Initial Conversation");
-      convList = [created.conversation];
+  // The workspace only mounts on the client, so reading the saved depth here is hydration-safe.
+  const [answerDepth, setAnswerDepth] = useState<AnswerDepth>(() => {
+    if (typeof window === "undefined") return "Balanced";
+    try {
+      const saved = localStorage.getItem("intellidoc-depth");
+      if (saved === "Concise" || saved === "Balanced" || saved === "Detailed") return saved;
+    } catch {
+      // ignore storage errors
     }
-    setConvs(convList);
-    setActiveConvId((prev) => (prev && convList.some((c) => c.id === prev) ? prev : convList[0].id));
+    return "Balanced";
+  });
+  const [sending, setSending] = useState(false);
+  const [sendingConvId, setSendingConvId] = useState<string | null>(null);
+  const [thinkingSince, setThinkingSince] = useState<number | null>(null);
+
+  /* ------------------------------- modals ----------------------------- */
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [confirmState, setConfirmState] = useState<ConfirmState>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const activeConvRef = useRef<string | null>(null);
+  const convsRef = useRef<ConversationItem[]>([]);
+  useEffect(() => {
+    activeConvRef.current = activeConvId;
+  }, [activeConvId]);
+  useEffect(() => {
+    convsRef.current = convs;
+  }, [convs]);
+
+  const handleDepthChange = (depth: AnswerDepth) => {
+    setAnswerDepth(depth);
+    try {
+      localStorage.setItem("intellidoc-depth", depth);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  /* -------------------------- conversation sync ----------------------- */
+  const syncConversations = useCallback(async () => {
+    try {
+      const res = await api.listConversations(user);
+      setConvs(res.conversations);
+    } catch {
+      // non-fatal: keep the current list
+    }
   }, [user]);
 
+  /* ----------------------------- initial load ------------------------- */
   useEffect(() => {
-    refreshData().catch(() => {});
-  }, [refreshData]);
+    let cancelled = false;
 
+    void (async () => {
+      try {
+        const [dRes, cRes] = await Promise.all([
+          api.listDocuments(user),
+          api.listConversations(user),
+        ]);
+        if (cancelled) return;
+
+        let convList = cRes.conversations;
+        if (convList.length === 0) {
+          const created = await api.createConversation(user, DEFAULT_TITLE);
+          if (cancelled) return;
+          convList = [created.conversation];
+        }
+
+        setDocs(dRes.documents);
+        setMaxPdfs(dRes.max_pdfs);
+        // Decide the initial selection outside the state updater: updaters must stay
+        // pure (React StrictMode invokes them twice in development).
+        const isInitialSelection = !selectionInitialized.current;
+        if (isInitialSelection) selectionInitialized.current = true;
+        const readyIds = dRes.documents
+          .filter((d) => d.processing_status === "ready")
+          .map((d) => d.id);
+        setSelectedDocIds((prev) =>
+          isInitialSelection
+            ? readyIds
+            : prev.filter((id) => dRes.documents.some((d) => d.id === id))
+        );
+        setConvs(convList);
+        setActiveConvId((prev) =>
+          prev && convList.some((c) => c.id === prev) ? prev : convList[0].id
+        );
+      } catch (err) {
+        if (cancelled) return;
+        toast({
+          title: "Couldn't load your workspace",
+          description: errorMessage(err, "Check that the IntelliDoc API is running and try again."),
+          variant: "error",
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, toast]);
+
+  /* ---------------------- load messages for a chat -------------------- */
   useEffect(() => {
     if (!activeConvId) return;
-    api
-      .getMessages(user, activeConvId)
-      .then((res) => setMessages(res.messages))
-      .catch(() => {});
-  }, [user, activeConvId]);
+    let cancelled = false;
+    const convId = activeConvId;
 
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, sending]);
+    // `messagesLoading` is derived from loadedConvId, so no state is set synchronously here.
+    Promise.all([
+      api.getMessages(user, convId),
+      api
+        .getFeedback(user, convId)
+        .catch(() => ({ feedback: {} as Record<string, FeedbackRating> })),
+    ])
+      .then(([mRes, fRes]) => {
+        if (cancelled) return;
+        setMessages(mRes.messages);
+        setFeedback(fRes.feedback);
+        setLoadedConvId(convId);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setMessages([]);
+        setFeedback({});
+        setLoadedConvId(convId);
+        toast({
+          title: "Couldn't load this conversation",
+          description: errorMessage(err),
+          variant: "error",
+        });
+      });
 
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activeConvId, toast]);
+
+  /* ------------------------------ shortcuts --------------------------- */
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -101,488 +229,664 @@ export function Workspace({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const filteredDocs = useMemo(
-    () => docs.filter((d) => d.filename.toLowerCase().includes(docSearch.toLowerCase())),
-    [docs, docSearch]
-  );
-
-  const handleUpload = async (file?: File) => {
-    if (!file) return;
-    setUploadError(null);
-    setUploading(true);
-    try {
-      await api.uploadDocument(user, file);
-      await refreshData();
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setUploading(false);
-    }
+  /* ------------------------------ sidebar ----------------------------- */
+  const toggleSidebar = () => {
+    setSidebarOpen((v) => {
+      const next = !v;
+      try {
+        localStorage.setItem("intellidoc-sidebar", next ? "open" : "closed");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   };
 
-  const handleDeleteDoc = async (id: string) => {
-    await api.deleteDocument(user, id);
-    await refreshData();
+  /* --------------------------- conversations -------------------------- */
+  const selectConversation = (id: string) => {
+    setActiveConvId(id);
+    setView("chat");
+    setMobileNavOpen(false);
+    if (id !== activeConvId) setQuestion("");
   };
 
   const handleNewChat = async () => {
-    const res = await api.createConversation(user, "New Conversation");
-    setConvs((prev) => [res.conversation, ...prev]);
-    setActiveConvId(res.conversation.id);
-    setMessages([]);
-  };
-
-  const handleDeleteConv = async (id: string) => {
-    await api.deleteConversation(user, id);
-    await refreshData();
-  };
-
-  const handleSend = async (textOverride?: string) => {
-    const q = (textOverride ?? question).trim();
-    if (!q || !activeConvId || selectedDocIds.length === 0 || sending) return;
-
-    if (!textOverride) setQuestion("");
-    setMessages((prev) => [...prev, { role: "user", content: q }]);
-    setSending(true);
+    setMobileNavOpen(false);
+    const current = convs.find((c) => c.id === activeConvId);
+    if (current && current.title === DEFAULT_TITLE && messages.length === 0 && view === "chat") {
+      return; // an empty draft conversation already exists — reuse it
+    }
     try {
-      const res = await api.chat(user, {
-        conversation_id: activeConvId,
-        question: q,
-        document_ids: selectedDocIds,
-        answer_depth: answerDepth,
-      });
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: res.answer,
-          answer_quality_metrics: res.quality_metrics,
-          latency_ms: res.latency_ms,
-          sources: res.sources,
-        },
-      ]);
+      const res = await api.createConversation(user, DEFAULT_TITLE);
+      setConvs((prev) => [res.conversation, ...prev]);
+      setActiveConvId(res.conversation.id);
+      setMessages([]);
+      setFeedback({});
+      setQuestion("");
+      setView("chat");
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "Request failed"}`,
-        },
-      ]);
-    } finally {
-      setSending(false);
+      toast({ title: "Couldn't start a new chat", description: errorMessage(err), variant: "error" });
     }
   };
 
-  const copyText = (text: string, idx: number) => {
-    navigator.clipboard.writeText(text);
-    setCopiedIdx(idx);
-    setTimeout(() => setCopiedIdx(null), 1500);
+  const handleRenameConversation = async (id: string, title: string) => {
+    const previous = convs;
+    setConvs((list) => list.map((c) => (c.id === id ? { ...c, title } : c)));
+    try {
+      await api.renameConversation(user, id, title);
+    } catch (err) {
+      setConvs(previous);
+      toast({ title: "Couldn't rename conversation", description: errorMessage(err), variant: "error" });
+      throw err;
+    }
   };
 
+  /* ------------------------------ documents --------------------------- */
+  const handleToggleDoc = (id: string) => {
+    setSelectedDocIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleSelectAllDocs = () => {
+    setSelectedDocIds(docs.filter((d) => d.processing_status === "ready").map((d) => d.id));
+  };
+
+  const handleClearSelection = () => setSelectedDocIds([]);
+
+  const handleUploadDocs = async (files: File[]) => {
+    if (files.length === 0) return;
+    if (uploading) return;
+    setUploadError(null);
+
+    const rejected = files.filter(
+      (f) => !(f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))
+    );
+    const pdfs = files.filter((f) => !rejected.includes(f));
+    const errors: string[] = rejected.map((f) => `${f.name} is not a PDF file.`);
+
+    const slots = Math.max(0, maxPdfs - docs.length);
+    if (pdfs.length > 0 && slots === 0) {
+      const msg = `Library capacity reached (${docs.length}/${maxPdfs}). Delete a document before uploading a new one.`;
+      setUploadError(msg);
+      toast({ title: "Library is full", description: msg, variant: "error" });
+      return;
+    }
+    const batch = pdfs.slice(0, slots);
+    if (pdfs.length > slots) {
+      errors.push(`${pdfs.length - slots} file(s) were skipped because only ${slots} library slot(s) remained.`);
+    }
+
+    if (batch.length > 0) {
+      setUploading(true);
+      let ok = 0;
+      let ocrNote: string | null = null;
+
+      for (const file of batch) {
+        setUploadFileName(file.name);
+        try {
+          const res = await api.uploadDocument(user, file);
+          ok += 1;
+          if (res.ocr_pages > 0) {
+            ocrNote = `OCR was applied to ${res.ocr_pages} page(s) of ${file.name}.`;
+          }
+          // Refresh after each file so the list, capacity and selection stay accurate.
+          const dRes = await api.listDocuments(user);
+          setDocs(dRes.documents);
+          setMaxPdfs(dRes.max_pdfs);
+          setSelectedDocIds((prev) => {
+            const stillThere = prev.filter((id) => dRes.documents.some((d) => d.id === id));
+            return stillThere.includes(res.document.id) ? stillThere : [...stillThere, res.document.id];
+          });
+        } catch (err) {
+          errors.push(`${file.name}: ${errorMessage(err, "Upload failed.")}`);
+        }
+      }
+
+      try {
+        const dRes = await api.listDocuments(user);
+        setDocs(dRes.documents);
+        setMaxPdfs(dRes.max_pdfs);
+        setSelectedDocIds((prev) => prev.filter((id) => dRes.documents.some((d) => d.id === id)));
+      } catch {
+        // the per-file refresh above already updated the list
+      }
+
+      setUploading(false);
+      setUploadFileName(null);
+
+      if (ok > 0) {
+        toast({
+          title: `${ok} ${ok === 1 ? "document" : "documents"} ready`,
+          description: ocrNote ?? "Indexed and added to your chat context.",
+          variant: "success",
+        });
+      }
+    }
+
+    if (errors.length > 0) {
+      setUploadError(errors.join(" "));
+      toast({
+        title: batch.length > 0 && errors.length <= batch.length ? "Upload issue" : "Upload failed",
+        description: errors[0],
+        variant: "error",
+      });
+    }
+  };
+
+  /* ------------------------------- chat ------------------------------- */
+  const runChat = async (convId: string, q: string, docIds: string[], mode: ChatMode) => {
+    setSending(true);
+    setSendingConvId(convId);
+    setThinkingSince(Date.now());
+    try {
+      const res = await api.chat(user, {
+        conversation_id: convId,
+        question: q,
+        document_ids: docIds,
+        answer_depth: answerDepth,
+        regenerate: mode.kind === "regenerate",
+      });
+
+      const assistantMsg: ChatMessage = {
+        id: res.assistant_message_id,
+        role: "assistant",
+        content: res.answer,
+        answer_quality_metrics: res.quality_metrics,
+        latency_ms: res.latency_ms,
+        sources: res.sources,
+        timestamp: new Date().toISOString(),
+      };
+
+      // Only touch the transcript if the user is still viewing this conversation.
+      if (activeConvRef.current === convId) {
+        if (mode.kind === "send") {
+          setMessages((prev) => [
+            ...prev.map((m) =>
+              m.id === mode.tempUserId
+                ? { ...m, id: res.user_message_id ?? undefined, clientOnly: false }
+                : m
+            ),
+            assistantMsg,
+          ]);
+        } else if (mode.kind === "regenerate") {
+          setMessages((prev) => prev.map((m, i) => (i === mode.replaceIndex ? assistantMsg : m)));
+          if (mode.oldAssistantId) {
+            const oldId = mode.oldAssistantId;
+            setFeedback((prev) => {
+              const next = { ...prev };
+              delete next[oldId];
+              return next;
+            });
+          }
+        } else {
+          setMessages((prev) => [...prev, assistantMsg]);
+        }
+      }
+
+      // Auto-title a fresh conversation from its first question.
+      if (mode.kind === "send" && mode.firstMessage) {
+        const conv = convsRef.current.find((c) => c.id === convId);
+        if (conv && (conv.title === DEFAULT_TITLE || conv.title === "Initial Conversation")) {
+          const title = titleFromQuestion(q);
+          setConvs((prev) => prev.map((c) => (c.id === convId ? { ...c, title } : c)));
+          try {
+            await api.renameConversation(user, convId, title);
+          } catch {
+            // keep the local title; sync below will reconcile if the server rejected it
+          }
+        }
+      }
+
+      await syncConversations();
+    } catch (err) {
+      const message = errorMessage(err);
+      if (activeConvRef.current === convId && mode.kind !== "regenerate") {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `err-${Date.now()}`,
+            role: "assistant",
+            content: `Couldn't generate an answer. ${message}`,
+            isError: true,
+            clientOnly: true,
+          },
+        ]);
+      }
+      toast({ title: "Request failed", description: message, variant: "error" });
+    } finally {
+      setSending(false);
+      setSendingConvId(null);
+      setThinkingSince(null);
+    }
+  };
+
+  const handleSend = (textOverride?: string) => {
+    const q = (textOverride ?? question).trim();
+    if (!q || !activeConvId || sending) return;
+    if (selectedDocIds.length === 0) {
+      toast({
+        title: "No documents in context",
+        description: "Select at least one PDF, then ask your question.",
+        variant: "error",
+      });
+      return;
+    }
+    const convId = activeConvId;
+    const docIds = [...selectedDocIds];
+    const firstMessage = messages.length === 0;
+
+    if (textOverride === undefined) setQuestion("");
+    if (view !== "chat") setView("chat");
+
+    const tempUserId = `temp-user-${Date.now()}`;
+    setMessages((prev) => [...prev, { id: tempUserId, role: "user", content: q, clientOnly: true }]);
+    void runChat(convId, q, docIds, { kind: "send", tempUserId, firstMessage });
+  };
+
+  const handleRegenerate = (index: number) => {
+    if (!activeConvId || sending) return;
+    const target = messages[index];
+    if (!target || target.role !== "assistant") return;
+    let q = "";
+    for (let i = index - 1; i >= 0; i--) {
+      if (messages[i]?.role === "user") {
+        q = messages[i].content;
+        break;
+      }
+    }
+    if (!q) return;
+    if (selectedDocIds.length === 0) {
+      toast({
+        title: "No documents in context",
+        description: "Select at least one PDF to regenerate this answer.",
+        variant: "error",
+      });
+      return;
+    }
+    void runChat(activeConvId, q, [...selectedDocIds], {
+      kind: "regenerate",
+      replaceIndex: index,
+      oldAssistantId: target.id,
+    });
+  };
+
+  const handleRetry = (errorIndex: number) => {
+    if (!activeConvId || sending) return;
+    let q = "";
+    for (let i = errorIndex - 1; i >= 0; i--) {
+      if (messages[i]?.role === "user") {
+        q = messages[i].content;
+        break;
+      }
+    }
+    if (!q) return;
+    if (selectedDocIds.length === 0) {
+      toast({
+        title: "No documents in context",
+        description: "Select at least one PDF, then try again.",
+        variant: "error",
+      });
+      return;
+    }
+    setMessages((prev) => prev.filter((_, i) => i !== errorIndex));
+    void runChat(activeConvId, q, [...selectedDocIds], { kind: "retry" });
+  };
+
+  const handleCopy = (text: string) => {
+    if (!navigator.clipboard) {
+      toast({ title: "Couldn't copy", description: "Clipboard is unavailable in this browser.", variant: "error" });
+      return;
+    }
+    navigator.clipboard
+      .writeText(text)
+      .then(() => toast({ title: "Copied to clipboard" }))
+      .catch(() =>
+        toast({ title: "Couldn't copy", description: "Your browser blocked clipboard access.", variant: "error" })
+      );
+  };
+
+  const handleFeedback = async (messageId: string, rating: FeedbackRating) => {
+    if (!activeConvId) return;
+    const previous = feedback[messageId];
+    const next: FeedbackRating | null = previous === rating ? null : rating;
+    setFeedback((prev) => {
+      const copy = { ...prev };
+      if (next) copy[messageId] = next;
+      else delete copy[messageId];
+      return copy;
+    });
+    try {
+      await api.setFeedback(user, activeConvId, messageId, next);
+    } catch (err) {
+      setFeedback((prev) => {
+        const copy = { ...prev };
+        if (previous) copy[messageId] = previous;
+        else delete copy[messageId];
+        return copy;
+      });
+      toast({ title: "Couldn't save feedback", description: errorMessage(err), variant: "error" });
+    }
+  };
+
+  /* ------------------------------ deletions --------------------------- */
+  const confirmDelete = async () => {
+    if (!confirmState || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmState.kind === "doc") {
+        const doc = confirmState.doc;
+        await api.deleteDocument(user, doc.id);
+        const dRes = await api.listDocuments(user);
+        setDocs(dRes.documents);
+        setMaxPdfs(dRes.max_pdfs);
+        setSelectedDocIds((prev) => prev.filter((id) => dRes.documents.some((d) => d.id === id)));
+        setUploadError(null);
+        if (previewDoc?.id === doc.id) setPreviewDoc(null);
+        toast({ title: "Document deleted", description: doc.filename, variant: "success" });
+      } else {
+        const conv = confirmState.conv;
+        await api.deleteConversation(user, conv.id);
+        let convList = (await api.listConversations(user)).conversations;
+        if (convList.length === 0) {
+          const created = await api.createConversation(user, DEFAULT_TITLE);
+          convList = [created.conversation];
+        }
+        setConvs(convList);
+        setActiveConvId((prev) =>
+          prev && convList.some((c) => c.id === prev) ? prev : convList[0].id
+        );
+        toast({ title: "Conversation deleted", description: conv.title, variant: "success" });
+      }
+    } catch (err) {
+      toast({
+        title: confirmState.kind === "doc" ? "Couldn't delete document" : "Couldn't delete conversation",
+        description: errorMessage(err),
+        variant: "error",
+      });
+    } finally {
+      setConfirmBusy(false);
+      setConfirmState(null);
+    }
+  };
+
+  /* ------------------------------- derived ---------------------------- */
+  const activeConversation = convs.find((c) => c.id === activeConvId) ?? null;
+  const showThinking = sending && sendingConvId === activeConvId;
+
+  const sidebarProps = {
+    user,
+    conversations: convs,
+    activeConvId,
+    onSelectConversation: selectConversation,
+    onNewChat: handleNewChat,
+    onRenameConversation: handleRenameConversation,
+    onRequestDeleteConversation: (conv: ConversationItem) => setConfirmState({ kind: "conv", conv }),
+    docs,
+    maxPdfs,
+    selectedDocIds,
+    onToggleDoc: handleToggleDoc,
+    onUploadDocs: (files: File[]) => void handleUploadDocs(files),
+    uploading,
+    uploadFileName,
+    onRequestDeleteDoc: (doc: DocumentItem) => setConfirmState({ kind: "doc", doc }),
+    onPreviewDoc: (doc: DocumentItem) => setPreviewDoc(doc),
+    onOpenLibrary: () => {
+      setView("library");
+      setMobileNavOpen(false);
+    },
+    view,
+    onOpenSettings: () => setSettingsOpen(true),
+    onLogout,
+    onOpenCommand: () => setCmdOpen(true),
+  };
+
+  const headerTitle =
+    view === "library"
+      ? "Document Library"
+      : activeConversation?.title ?? (messagesLoading ? "Loading conversation…" : "New conversation");
+
+  const headerSubtitle =
+    view === "library"
+      ? "Upload, preview and choose what the assistant can read"
+      : activeConversation
+        ? `${selectedDocIds.length} of ${docs.length} ${docs.length === 1 ? "document" : "documents"} in context`
+        : "";
+
   return (
-    <div className="flex h-screen overflow-hidden bg-[#070b0a] text-zinc-100">
-      {/* Sidebar */}
+    <div className="flex h-full w-full overflow-hidden bg-bg text-ink">
+      {/* ---------------- Desktop sidebar ---------------- */}
       <AnimatePresence initial={false}>
         {sidebarOpen && (
           <motion.aside
+            key="sidebar"
             initial={{ width: 0, opacity: 0 }}
-            animate={{ width: 320, opacity: 1 }}
+            animate={{ width: SIDEBAR_WIDTH, opacity: 1 }}
             exit={{ width: 0, opacity: 0 }}
-            transition={{ duration: 0.22 }}
-            className="flex h-full shrink-0 flex-col border-r border-zinc-800/80 bg-[#0b1110] overflow-hidden"
+            transition={{ duration: reduce ? 0 : 0.28, ease: EASE }}
+            className="hidden h-full shrink-0 overflow-hidden border-r border-line lg:block"
           >
-            <div className="flex items-center justify-between border-b border-zinc-800/80 px-4 py-3.5">
-              <div className="flex items-center gap-2 font-bold text-white">
-                <Sparkles className="h-4 w-4 text-emerald-400" />
-                <span>IntelliDoc AI</span>
-              </div>
-              <button
-                onClick={() => setCmdOpen(true)}
-                className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-400 hover:text-white"
-                title="Command Palette"
-              >
-                <Command className="h-3 w-3" /> K
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
-              {/* Conversations */}
-              <section className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                    Conversations
-                  </span>
-                  <button
-                    onClick={handleNewChat}
-                    className="flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
-                  >
-                    <Plus className="h-3 w-3" /> New
-                  </button>
-                </div>
-                <div className="space-y-1">
-                  {convs.map((c) => (
-                    <div
-                      key={c.id}
-                      className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-xs transition-colors cursor-pointer ${
-                        c.id === activeConvId
-                          ? "bg-zinc-800/90 text-white"
-                          : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                      }`}
-                      onClick={() => setActiveConvId(c.id)}
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                        <span className="truncate">{c.title}</span>
-                      </span>
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteConv(c.id);
-                        }}
-                        className="opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-rose-400"
-                        aria-label="Delete conversation"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              {/* Document Library */}
-              <section className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                    Library ({docs.length}/{maxPdfs})
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setDocView("list")}
-                      className={`p-1 rounded ${docView === "list" ? "bg-zinc-800 text-white" : "text-zinc-500"}`}
-                      aria-label="List view"
-                    >
-                      <List className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      onClick={() => setDocView("grid")}
-                      className={`p-1 rounded ${docView === "grid" ? "bg-zinc-800 text-white" : "text-zinc-500"}`}
-                      aria-label="Grid view"
-                    >
-                      <LayoutGrid className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                  <div
-                    className="h-full bg-emerald-500 transition-all"
-                    style={{ width: `${Math.min(100, (docs.length / Math.max(1, maxPdfs)) * 100)}%` }}
-                  />
-                </div>
-
-                {/* Drag & Drop Upload */}
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    handleUpload(e.dataTransfer.files?.[0]);
-                  }}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="cursor-pointer rounded-xl border border-dashed border-zinc-700 bg-zinc-900/50 p-3 text-center hover:border-emerald-500/60 transition-colors"
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept=".pdf"
-                    className="hidden"
-                    onChange={(e) => handleUpload(e.target.files?.[0])}
-                  />
-                  <Upload className="mx-auto h-4 w-4 text-emerald-400 mb-1" />
-                  <p className="text-[11px] text-zinc-300">
-                    {uploading ? "Processing PDF & OCR..." : "Drop PDF or click to upload"}
-                  </p>
-                </div>
-
-                {uploadError && (
-                  <p className="rounded-lg bg-rose-500/10 border border-rose-500/30 p-2 text-[11px] text-rose-300">
-                    {uploadError}
-                  </p>
-                )}
-
-                <div className="relative">
-                  <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-500" />
-                  <input
-                    type="text"
-                    value={docSearch}
-                    onChange={(e) => setDocSearch(e.target.value)}
-                    placeholder="Filter documents..."
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 pl-8 pr-2.5 py-1.5 text-xs text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-
-                <div className={docView === "grid" ? "grid grid-cols-2 gap-2" : "space-y-1.5"}>
-                  {filteredDocs.map((doc) => {
-                    const checked = selectedDocIds.includes(doc.id);
-                    return (
-                      <div
-                        key={doc.id}
-                        className={`group rounded-xl border p-2 text-xs transition-all ${
-                          checked
-                            ? "border-emerald-500/40 bg-emerald-500/5"
-                            : "border-zinc-800/80 bg-zinc-900/40"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-1.5">
-                          <label className="flex items-start gap-2 cursor-pointer min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() =>
-                                setSelectedDocIds((prev) =>
-                                  checked ? prev.filter((i) => i !== doc.id) : [...prev, doc.id]
-                                )
-                              }
-                              className="mt-0.5 accent-emerald-500"
-                            />
-                            <div className="min-w-0">
-                              <p className="truncate font-medium text-zinc-200">{doc.filename}</p>
-                              <p className="text-[10px] text-zinc-500">
-                                {doc.page_count}p · {doc.processing_status}
-                              </p>
-                            </div>
-                          </label>
-                          <button
-                            onClick={() => handleDeleteDoc(doc.id)}
-                            className="opacity-0 group-hover:opacity-100 text-zinc-500 hover:text-rose-400"
-                            aria-label="Delete document"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            </div>
-
-            {/* Footer: User & Depth */}
-            <div className="border-t border-zinc-800/80 p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-zinc-400">Depth</span>
-                <select
-                  value={answerDepth}
-                  onChange={(e) => setAnswerDepth(e.target.value as typeof answerDepth)}
-                  className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-white"
-                >
-                  <option value="Balanced">Balanced</option>
-                  <option value="Concise">Concise</option>
-                  <option value="Detailed">Detailed</option>
-                </select>
-              </div>
-              <div className="flex items-center justify-between pt-1">
-                <div className="truncate text-xs">
-                  <p className="font-medium text-zinc-200 truncate">{user.full_name}</p>
-                  <p className="text-[10px] text-zinc-500 truncate">{user.email}</p>
-                </div>
-                <button
-                  onClick={onLogout}
-                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                  title="Sign Out"
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
-              </div>
+            <div style={{ width: SIDEBAR_WIDTH }} className="h-full">
+              <SidebarContent {...sidebarProps} onCollapse={toggleSidebar} />
             </div>
           </motion.aside>
         )}
       </AnimatePresence>
 
-      {/* Main Content */}
-      <main className="flex flex-1 flex-col min-w-0">
-        <header className="flex items-center justify-between border-b border-zinc-800/80 px-4 py-3 bg-[#070b0a]/80 backdrop-blur-md">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setSidebarOpen((v) => !v)}
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-white"
-              aria-label="Toggle sidebar"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-            <div>
-              <h2 className="text-sm font-semibold text-white">Document Intelligence Workspace</h2>
-              <p className="text-[11px] text-zinc-400">
-                {selectedDocIds.length} of {docs.length} PDFs active in context
-              </p>
-            </div>
-          </div>
-        </header>
-
-        {/* Chat Area */}
-        <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
-          <div className="mx-auto max-w-3xl space-y-5">
-            {messages.length === 0 && (
-              <motion.div
-                initial={{ opacity: 0, y: 12 }}
-                animate={{ opacity: 1, y: 0 }}
-                className="rounded-2xl border border-zinc-800/80 bg-zinc-950/60 p-8 text-center space-y-4"
-              >
-                <FileText className="mx-auto h-8 w-8 text-emerald-400" />
-                <h3 className="text-lg font-semibold text-white">Ask anything about your PDFs</h3>
-                <p className="text-sm text-zinc-400 max-w-md mx-auto">
-                  Select documents in the sidebar and ask a question. Answers include inline
-                  citations and an evidence-based quality score.
-                </p>
-                <div className="flex flex-wrap justify-center gap-2 pt-2">
-                  {[
-                    "Summarize the key findings",
-                    "What are the main limitations?",
-                    "Compare the methods discussed",
-                  ].map((prompt) => (
-                    <button
-                      key={prompt}
-                      onClick={() => handleSend(prompt)}
-                      disabled={selectedDocIds.length === 0}
-                      className="rounded-full border border-zinc-800 bg-zinc-900 px-3.5 py-1.5 text-xs text-zinc-300 hover:border-emerald-500/50 hover:text-white disabled:opacity-40"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
-              </motion.div>
-            )}
-
-            {messages.map((m, idx) => (
-              <motion.div
-                key={idx}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                className={`rounded-2xl border p-4 sm:p-5 ${
-                  m.role === "user"
-                    ? "border-zinc-800 bg-zinc-900/60 ml-8 sm:ml-16"
-                    : "border-zinc-800/80 border-l-2 border-l-emerald-500 bg-zinc-950/80 mr-4 sm:mr-10"
-                }`}
-              >
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                    {m.role === "user" ? user.full_name : "IntelliDoc AI"}
-                  </span>
-                  {m.role === "assistant" && (
-                    <button
-                      onClick={() => copyText(m.content, idx)}
-                      className="text-zinc-500 hover:text-zinc-200"
-                      title="Copy response"
-                    >
-                      {copiedIdx === idx ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                  )}
-                </div>
-                <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-200">
-                  {m.content}
-                </div>
-                {m.role === "assistant" && (
-                  <>
-                    <QualityMeter metrics={m.answer_quality_metrics} />
-                    <PipelinePanel latency={m.latency_ms} sources={m.sources} />
-                  </>
-                )}
-              </motion.div>
-            ))}
-
-            {sending && (
-              <div className="rounded-2xl border border-zinc-800/80 bg-zinc-950/80 p-4 text-xs text-zinc-400 animate-pulse">
-                Retrieving evidence, reranking chunks, and generating grounded answer...
-              </div>
-            )}
-            <div ref={chatEndRef} />
-          </div>
-        </div>
-
-        {/* Floating Composer */}
-        <div className="border-t border-zinc-800/80 bg-[#070b0a]/90 p-4">
-          <div className="mx-auto max-w-3xl flex items-end gap-2 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-2.5 focus-within:border-emerald-500/60 transition-colors">
-            <textarea
-              rows={1}
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  handleSend();
-                }
-              }}
-              placeholder={
-                selectedDocIds.length === 0
-                  ? "Upload & select a PDF in the sidebar first..."
-                  : "Ask a question about your selected PDFs... (Enter to send)"
-              }
-              disabled={selectedDocIds.length === 0 || sending}
-              className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-white placeholder-zinc-500 focus:outline-none"
-            />
-            <button
-              onClick={() => handleSend()}
-              disabled={selectedDocIds.length === 0 || !question.trim() || sending}
-              className="rounded-xl bg-emerald-500 p-2.5 text-zinc-950 hover:bg-emerald-400 disabled:opacity-40 transition-colors"
-              aria-label="Send question"
-            >
-              <Send className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      </main>
-
-      {/* Command Palette (Ctrl/Cmd + K) */}
+      {/* ---------------- Mobile navigation drawer ---------------- */}
       <AnimatePresence>
-        {cmdOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-24 p-4 backdrop-blur-sm"
-            onClick={() => setCmdOpen(false)}
-          >
+        {mobileNavOpen && (
+          <>
             <motion.div
-              initial={{ scale: 0.96, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.96, opacity: 0 }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-4 shadow-2xl space-y-3"
+              key="nav-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: reduce ? 0 : 0.2 }}
+              onClick={() => setMobileNavOpen(false)}
+              className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[2px] lg:hidden"
+              aria-hidden="true"
+            />
+            <motion.aside
+              key="nav-drawer"
+              initial={{ x: reduce ? 0 : -(SIDEBAR_WIDTH + 24), opacity: reduce ? 0 : 1 }}
+              animate={{ x: 0, opacity: 1 }}
+              exit={{ x: reduce ? 0 : -(SIDEBAR_WIDTH + 24), opacity: reduce ? 0 : 1 }}
+              transition={{ duration: reduce ? 0 : 0.3, ease: EASE }}
+              className="fixed inset-y-0 left-0 z-50 w-[300px] max-w-[86vw] border-r border-line shadow-float lg:hidden"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Navigation"
             >
-              <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
-                <span className="text-xs font-semibold text-zinc-300">Command Palette</span>
-                <button onClick={() => setCmdOpen(false)} className="text-zinc-500 hover:text-white">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="space-y-1 text-xs">
-                <button
-                  onClick={() => {
-                    handleNewChat();
-                    setCmdOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-zinc-200 hover:bg-zinc-900"
-                >
-                  <Plus className="h-4 w-4 text-emerald-400" /> New Conversation
-                </button>
-                <button
-                  onClick={() => {
-                    fileInputRef.current?.click();
-                    setCmdOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-zinc-200 hover:bg-zinc-900"
-                >
-                  <Upload className="h-4 w-4 text-emerald-400" /> Upload PDF
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
+              <SidebarContent {...sidebarProps} onCollapse={() => setMobileNavOpen(false)} isMobile />
+            </motion.aside>
+          </>
         )}
       </AnimatePresence>
+
+      {/* ---------------- Main column ---------------- */}
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* Top bar */}
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-bg/85 px-2.5 backdrop-blur-md sm:gap-3 sm:px-4">
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            aria-label="Open navigation"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-ink lg:hidden"
+          >
+            <Menu className="h-[18px] w-[18px]" />
+          </button>
+          {!sidebarOpen && (
+            <button
+              type="button"
+              onClick={toggleSidebar}
+              aria-label="Expand sidebar"
+              data-tip="Expand sidebar"
+              className="tip hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-ink lg:flex"
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                <path d="M9 4v16" />
+                <path d="M13.5 10l2 2-2 2" />
+              </svg>
+            </button>
+          )}
+
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[13.5px] font-medium leading-tight text-ink">{headerTitle}</p>
+            {headerSubtitle && (
+              <p className="mt-0.5 hidden truncate text-[11.5px] leading-tight text-faint sm:block">
+                {headerSubtitle}
+              </p>
+            )}
+          </div>
+
+          {/* Context chip → library */}
+          <button
+            type="button"
+            onClick={() => setView(view === "library" ? "chat" : "library")}
+            aria-label={view === "library" ? "Switch to chat" : "Open document library"}
+            title={view === "library" ? "Back to chat" : "Manage documents in context"}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12px] text-muted transition-colors hover:border-line-strong hover:text-ink"
+          >
+            {view === "library" ? (
+              <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
+            ) : (
+              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
+            <span className="hidden sm:inline">{view === "library" ? "Chat" : "Library"}</span>
+            <span className="h-3.5 w-px bg-line sm:hidden" aria-hidden="true" />
+            <FileText className="h-3.5 w-3.5 text-faint sm:hidden" strokeWidth={1.75} />
+            {view === "chat" && (
+              <span className="tabular-nums font-medium text-ink">
+                {selectedDocIds.length}/{docs.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface2 hover:text-ink"
+          >
+            {theme === "dark" ? (
+              <Sun className="h-4 w-4" strokeWidth={1.75} />
+            ) : (
+              <Moon className="h-4 w-4" strokeWidth={1.75} />
+            )}
+          </button>
+        </header>
+
+        {/* Chat view — kept mounted so drafts and scroll position survive view switches */}
+        <div className={cx("flex min-h-0 flex-1 flex-col", view !== "chat" && "hidden")}>
+          <ChatView
+            user={user}
+            activeConvId={activeConvId}
+            messages={messages}
+            messagesLoading={messagesLoading}
+            docs={docs}
+            selectedDocIds={selectedDocIds}
+            onToggleDoc={handleToggleDoc}
+            feedback={feedback}
+            sending={sending}
+            showThinking={showThinking}
+            thinkingSince={thinkingSince}
+            question={question}
+            onQuestionChange={setQuestion}
+            onSend={handleSend}
+            onUploadDocs={(files) => void handleUploadDocs(files)}
+            uploading={uploading}
+            uploadFileName={uploadFileName}
+            onOpenLibrary={() => setView("library")}
+            answerDepth={answerDepth}
+            onDepthChange={handleDepthChange}
+            onCopy={handleCopy}
+            onFeedback={(id, rating) => void handleFeedback(id, rating)}
+            onRegenerate={handleRegenerate}
+            onRetry={handleRetry}
+          />
+        </div>
+
+        {/* Library view */}
+        {view === "library" && (
+          <motion.div
+            initial={{ opacity: 0, y: reduce ? 0 : 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduce ? 0 : 0.24, ease: EASE }}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <LibraryView
+              docs={docs}
+              maxPdfs={maxPdfs}
+              selectedDocIds={selectedDocIds}
+              onToggleDoc={handleToggleDoc}
+              onSelectAll={handleSelectAllDocs}
+              onClearSelection={handleClearSelection}
+              onUploadDocs={(files) => void handleUploadDocs(files)}
+              uploading={uploading}
+              uploadFileName={uploadFileName}
+              uploadError={uploadError}
+              onDismissUploadError={() => setUploadError(null)}
+              onRequestDeleteDoc={(doc) => setConfirmState({ kind: "doc", doc })}
+              onPreviewDoc={(doc) => setPreviewDoc(doc)}
+              onBackToChat={() => setView("chat")}
+            />
+          </motion.div>
+        )}
+      </main>
+
+      {/* ---------------- Portals ---------------- */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        user={user}
+        answerDepth={answerDepth}
+        onDepthChange={handleDepthChange}
+        onLogout={onLogout}
+      />
+
+      <CommandPalette
+        key={cmdOpen ? "palette-open" : "palette-closed"}
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        conversations={convs}
+        activeConvId={activeConvId}
+        docs={docs}
+        selectedDocIds={selectedDocIds}
+        theme={theme}
+        onNewChat={() => void handleNewChat()}
+        onUpload={() => setView("library")}
+        onOpenLibrary={() => setView("library")}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleTheme={toggleTheme}
+        onSelectConversation={selectConversation}
+        onToggleDoc={handleToggleDoc}
+        onPreviewDoc={(doc) => setPreviewDoc(doc)}
+      />
+
+      <DocumentPreviewModal doc={previewDoc} user={user} onClose={() => setPreviewDoc(null)} />
+
+      <ConfirmDialog
+        open={!!confirmState}
+        title={
+          confirmState?.kind === "doc"
+            ? "Delete this document?"
+            : "Delete this conversation?"
+        }
+        description={
+          confirmState?.kind === "doc"
+            ? `“${confirmState.doc.filename}” and its indexed content will be permanently removed from your library.`
+            : confirmState?.kind === "conv"
+              ? `“${confirmState.conv.title}” and all of its messages will be permanently deleted.`
+              : ""
+        }
+        confirmLabel={confirmState?.kind === "doc" ? "Delete document" : "Delete conversation"}
+        loading={confirmBusy}
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 }

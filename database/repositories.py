@@ -82,6 +82,13 @@ class DataRepository:
                     summary TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS message_feedback (
+                    message_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    rating TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             conn.commit()
@@ -298,6 +305,31 @@ class DataRepository:
             conn.commit()
         return conv
 
+    def update_conversation_title(
+        self, user_id: str, conversation_id: str, title: str
+    ) -> Optional[dict[str, Any]]:
+        if self._client:
+            res = (
+                self._client.table("conversations")
+                .update({"title": title, "updated_at": _now_iso()})
+                .eq("user_id", user_id)
+                .eq("id", conversation_id)
+                .execute()
+            )
+            return res.data[0] if res.data else None
+        with sqlite3.connect(self._db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE user_id = ? AND id = ?",
+                (title, _now_iso(), user_id, conversation_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM conversations WHERE user_id = ? AND id = ?",
+                (user_id, conversation_id),
+            ).fetchone()
+            return dict(row) if row else None
+
     def delete_conversation(self, user_id: str, conversation_id: str) -> None:
         if self._client:
             (
@@ -315,6 +347,10 @@ class DataRepository:
             )
             conn.execute(
                 "DELETE FROM conversation_memories WHERE user_id = ? AND conversation_id = ?",
+                (user_id, conversation_id),
+            )
+            conn.execute(
+                "DELETE FROM message_feedback WHERE user_id = ? AND conversation_id = ?",
                 (user_id, conversation_id),
             )
             conn.execute(
@@ -369,6 +405,23 @@ class DataRepository:
             conn.commit()
         return msg
 
+    def delete_message(self, user_id: str, message_id: str) -> None:
+        """Remove a single message and any feedback attached to it."""
+        if self._client:
+            self._client.table("messages").delete().eq("user_id", user_id).eq(
+                "id", message_id
+            ).execute()
+            return
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                "DELETE FROM messages WHERE user_id = ? AND id = ?", (user_id, message_id)
+            )
+            conn.execute(
+                "DELETE FROM message_feedback WHERE user_id = ? AND message_id = ?",
+                (user_id, message_id),
+            )
+            conn.commit()
+
     def get_messages(self, user_id: str, conversation_id: str) -> list[dict[str, Any]]:
         if self._client:
             res = (
@@ -392,6 +445,71 @@ class DataRepository:
                 d["answer_quality_metrics"] = json.loads(d.get("answer_quality_metrics") or "{}")
                 out.append(d)
             return out
+
+    # --- Message Feedback ---
+    def set_message_feedback(
+        self,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+        rating: Optional[str],
+    ) -> Optional[str]:
+        """Store or clear a thumbs rating for an assistant message."""
+        if self._client:
+            q = (
+                self._client.table("message_feedback")
+                .delete()
+                .eq("user_id", user_id)
+                .eq("message_id", message_id)
+            )
+            if not rating:
+                q.execute()
+                return None
+            self._client.table("message_feedback").upsert(
+                {
+                    "message_id": message_id,
+                    "user_id": user_id,
+                    "conversation_id": conversation_id,
+                    "rating": rating,
+                    "updated_at": _now_iso(),
+                },
+                on_conflict="message_id",
+            ).execute()
+            return rating
+        with sqlite3.connect(self._db_path) as conn:
+            if not rating:
+                conn.execute(
+                    "DELETE FROM message_feedback WHERE user_id = ? AND message_id = ?",
+                    (user_id, message_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO message_feedback (message_id, user_id, conversation_id, rating, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET rating = excluded.rating, updated_at = excluded.updated_at
+                    """,
+                    (message_id, user_id, conversation_id, rating, _now_iso()),
+                )
+            conn.commit()
+        return rating
+
+    def get_feedback(self, user_id: str, conversation_id: str) -> dict[str, str]:
+        if self._client:
+            res = (
+                self._client.table("message_feedback")
+                .select("message_id, rating")
+                .eq("user_id", user_id)
+                .eq("conversation_id", conversation_id)
+                .execute()
+            )
+            return {row["message_id"]: row["rating"] for row in (res.data or [])}
+        with sqlite3.connect(self._db_path) as conn:
+            rows = conn.execute(
+                "SELECT message_id, rating FROM message_feedback WHERE user_id = ? AND conversation_id = ?",
+                (user_id, conversation_id),
+            ).fetchall()
+            return {r[0]: r[1] for r in rows}
 
     # --- Conversation Memories ---
     def get_memory_summary(self, user_id: str, conversation_id: str) -> str:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pydantic import BaseModel
@@ -68,11 +68,20 @@ class CreateConversationRequest(BaseModel):
     title: str = "New Conversation"
 
 
+class RenameConversationRequest(BaseModel):
+    title: str
+
+
+class FeedbackRequest(BaseModel):
+    rating: Optional[str] = None  # "up" | "down" | None (clear)
+
+
 class ChatRequest(BaseModel):
     conversation_id: str
     question: str
     document_ids: list[str]
     answer_depth: str = "Balanced"
+    regenerate: bool = False
 
 
 @app.get("/api/health")
@@ -156,6 +165,34 @@ async def upload_document(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/documents/{document_id}/file")
+def get_document_file(
+    document_id: str,
+    x_user_id: Optional[str] = Header(default=None),
+    x_access_token: Optional[str] = Header(default=None),
+):
+    """Stream the stored original PDF for the authenticated owner (in-app preview)."""
+    user_id = _require_user(x_user_id)
+    repo = DataRepository(access_token=x_access_token)
+    doc = repo.get_document(user_id, document_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found or access denied.")
+    storage = StorageManager(access_token=x_access_token)
+    try:
+        pdf_bytes = storage.get_pdf(doc["storage_path"])
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    safe_name = (doc.get("filename") or "document.pdf").replace('"', "")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
 @app.delete("/api/documents/{document_id}")
 def delete_document(
     document_id: str,
@@ -192,6 +229,53 @@ def create_conversation(
     user_id = _require_user(x_user_id)
     repo = DataRepository(access_token=x_access_token)
     return {"conversation": repo.create_conversation(user_id, title=req.title)}
+
+
+@app.patch("/api/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str,
+    req: RenameConversationRequest,
+    x_user_id: Optional[str] = Header(default=None),
+    x_access_token: Optional[str] = Header(default=None),
+):
+    user_id = _require_user(x_user_id)
+    title = req.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title cannot be empty.")
+    if len(title) > 120:
+        raise HTTPException(status_code=400, detail="Title must be 120 characters or fewer.")
+    repo = DataRepository(access_token=x_access_token)
+    updated = repo.update_conversation_title(user_id, conversation_id, title)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"conversation": updated}
+
+
+@app.get("/api/conversations/{conversation_id}/feedback")
+def get_feedback(
+    conversation_id: str,
+    x_user_id: Optional[str] = Header(default=None),
+    x_access_token: Optional[str] = Header(default=None),
+):
+    user_id = _require_user(x_user_id)
+    repo = DataRepository(access_token=x_access_token)
+    return {"feedback": repo.get_feedback(user_id, conversation_id)}
+
+
+@app.post("/api/conversations/{conversation_id}/messages/{message_id}/feedback")
+def set_feedback(
+    conversation_id: str,
+    message_id: str,
+    req: FeedbackRequest,
+    x_user_id: Optional[str] = Header(default=None),
+    x_access_token: Optional[str] = Header(default=None),
+):
+    user_id = _require_user(x_user_id)
+    if req.rating not in (None, "up", "down"):
+        raise HTTPException(status_code=400, detail="Rating must be 'up', 'down', or null.")
+    repo = DataRepository(access_token=x_access_token)
+    stored = repo.set_message_feedback(user_id, conversation_id, message_id, req.rating)
+    return {"message_id": message_id, "rating": stored}
 
 
 @app.delete("/api/conversations/{conversation_id}")
@@ -245,8 +329,16 @@ def chat(
         answer_depth=req.answer_depth,
     )
 
-    repo.add_message(user_id, req.conversation_id, "user", req.question)
-    repo.add_message(
+    # On regenerate the question is already stored in history; avoid duplicating it
+    # and replace the previous assistant reply instead of stacking a second one.
+    if req.regenerate and messages and messages[-1].get("role") == "assistant":
+        repo.delete_message(user_id, messages[-1]["id"])
+    user_msg = (
+        None
+        if req.regenerate
+        else repo.add_message(user_id, req.conversation_id, "user", req.question)
+    )
+    assistant_msg = repo.add_message(
         user_id,
         req.conversation_id,
         "assistant",
@@ -281,4 +373,6 @@ def chat(
         "quality_metrics": rag_res["quality_metrics"],
         "latency_ms": rag_res["latency_ms"],
         "sources": sources,
+        "user_message_id": user_msg["id"] if user_msg else None,
+        "assistant_message_id": assistant_msg["id"],
     }

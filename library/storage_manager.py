@@ -41,6 +41,15 @@ class StorageManager:
         dest.write_bytes(pdf_bytes)
         return path
 
+    def get_pdf(self, storage_path: str) -> bytes:
+        """Return the stored original PDF bytes (used for in-app preview)."""
+        if self._client:
+            return self._client.storage.from_(self._bucket).download(storage_path)
+        target = self._local_root / storage_path
+        if not target.exists():
+            raise FileNotFoundError("Stored PDF file not found.")
+        return target.read_bytes()
+
     def delete_pdf(self, storage_path: str) -> None:
         if self._client:
             self._client.storage.from_(self._bucket).remove([storage_path])
