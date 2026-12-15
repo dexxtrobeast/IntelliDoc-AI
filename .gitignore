@@ -5,7 +5,17 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
-# Virtual environments
+# Virtual environments & secrets
 .venv
 .env
+frontend/.env*
+
+# Local persistent data & uploads
+data/
+
+# Next.js frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
