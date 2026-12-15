@@ -7,6 +7,7 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { Check, Copy, FileText } from "lucide-react";
+import { protectCurrencyDollars } from "@/lib/markdown";
 
 type CitationHandler = (source: string, page: number) => void;
 
@@ -105,7 +106,11 @@ interface MarkdownProps {
 }
 
 function MarkdownImpl({ content, onCitationClick }: MarkdownProps) {
-  const processed = useMemo(() => linkifyCitations(content), [content]);
+  // Escape currency `$` signs before remark-math runs, then turn [Source: …] into chips.
+  const processed = useMemo(
+    () => linkifyCitations(protectCurrencyDollars(content)),
+    [content]
+  );
 
   const components = useMemo<Components>(
     () => ({

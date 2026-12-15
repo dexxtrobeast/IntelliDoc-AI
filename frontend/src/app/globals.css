@@ -163,9 +163,13 @@ button:disabled {
   cursor: not-allowed;
 }
 
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+/* Layered so Tailwind `outline-none` utilities can opt out (e.g. custom inputs
+   that draw their own focus ring) while plain buttons/links keep a visible ring. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }
 
 /* Slim, quiet scrollbars */
