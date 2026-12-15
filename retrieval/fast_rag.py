@@ -39,6 +39,25 @@ _DEPTH_GUIDANCE = {
 }
 
 
+def _extract_text(resp: Any) -> str:
+    """Safely extract a plain string from a LangChain AIMessage (handles list content blocks)."""
+    text_attr = getattr(resp, "text", None)
+    if isinstance(text_attr, str) and text_attr.strip():
+        return text_attr
+    content = getattr(resp, "content", resp)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(parts).strip()
+    return str(content)
+
+
 def run_fast_rag(
     question: str,
     retriever: HybridRetriever,
@@ -117,7 +136,7 @@ def run_fast_rag(
 
     model = llm or init_chat_model(model=config.llm_model)
     resp = model.invoke(prompt)
-    answer = getattr(resp, "content", str(resp))
+    answer = _extract_text(resp)
     generation_ms = (time.perf_counter() - t0) * 1000
 
     # 6. Answer Quality Meter

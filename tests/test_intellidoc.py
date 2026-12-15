@@ -268,3 +268,39 @@ def test_persistence_across_restart_and_fast_rag(tmp_path):
     )
     assert res["quality_metrics"]["overall_quality"] > 50
     assert res["latency_ms"]["total_ms"] >= 0
+
+
+def test_sstf_list_content_type_error_fix():
+    from unittest.mock import MagicMock
+    from retrieval.fast_rag import run_fast_rag
+
+    chunks = [
+        {
+            "chunk_id": "c1",
+            "document_id": "d1",
+            "user_id": "u1",
+            "content": "SSTF (Shortest Seek Time First) selects the disk I/O request closest to the current head position.",
+            "source": "os.pdf",
+            "page_number": 4,
+        }
+    ]
+    mock_llm = MagicMock()
+    # Simulate Gemini returning list-based content blocks instead of str
+    mock_llm.invoke.return_value = MagicMock(
+        text=None,
+        content=[
+            {
+                "type": "text",
+                "text": "SSTF stands for Shortest Seek Time First [Source: os.pdf, Page 4].",
+            }
+        ],
+    )
+    res = run_fast_rag(
+        question="What is SSTF? How is it different from others?",
+        retriever=HybridRetriever(chunks=chunks),
+        user_id="u1",
+        llm=mock_llm,
+    )
+    assert isinstance(res["answer"], str)
+    assert "SSTF" in res["answer"]
+    assert res["quality_metrics"]["overall_quality"] > 0
