@@ -8,12 +8,27 @@ wheels/
 .pytest_cache/
 
 # Virtual environments & secrets
-.venv
+.venv/
+venv/
+env/
 .env
+.env.*
+!.env.example
 frontend/.env*
 
-# Local persistent data & uploads
+# Local persistent data, databases & uploads
 data/
+uploads/
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs & OS/IDE files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
 
 # Next.js frontend
 frontend/node_modules/
