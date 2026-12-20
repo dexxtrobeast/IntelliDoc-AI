@@ -1,131 +1,180 @@
-# IntelliDoc AI
+# IntelliDoc AI — RAG-Powered Document Intelligence
 
-**Retrieval-Augmented Generation (RAG) Document Intelligence Platform**
+**Turn your PDFs into searchable knowledge and grounded conversations.**
 
-![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![LangChain](https://img.shields.io/badge/LangChain-RAG-1C3C3C)
-![Gemini](https://img.shields.io/badge/Google-Gemini-4285F4?logo=google&logoColor=white)
-![Next.js](https://img.shields.io/badge/Next.js-16-000000?logo=next.js)
-![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi&logoColor=white)
+[Live Demo](https://intelli-doc-ai-beta.vercel.app/) · [GitHub Repository](https://github.com/dexxtrobeast/IntelliDoc-AI)
 
-IntelliDoc AI is a **Retrieval-Augmented Generation (RAG)** system for querying user-uploaded PDFs. Rather than relying on an LLM's parametric memory, it extracts, chunks, embeds, and indexes PDF content per user, retrieves the most relevant passages using hybrid search and reranking, and generates context-grounded answers with page-level citations and an evidence-based quality score.
+IntelliDoc AI is a document intelligence application built using **Retrieval-Augmented Generation (RAG)**. It allows users to upload PDF documents, retrieve relevant information using semantic and keyword-based search, and generate context-grounded answers using Google Gemini.
 
----
+Instead of relying entirely on an LLM's pretrained knowledge, IntelliDoc AI retrieves relevant document passages and uses them as context during generation, enabling answers with source references and page-level citations.
 
 ## Key Features
 
-- **Hybrid RAG Retrieval**: Combines dense vector similarity (`gemini-embedding-2`) with sparse BM25 (`rank-bm25`) using Reciprocal Rank Fusion (`retrieval/hybrid_search.py`), followed by lexical/relevance reranking (`retrieval/reranker.py`).
-- **Context-Grounded Generation**: Enforces token budgets, deduplicates chunks, and validates inline `[Source: filename, Page N]` citations against retrieved metadata (`retrieval/context_builder.py`).
-- **Adaptive Answer Depth**: Supports `Concise`, `Balanced`, and `Detailed` response modes (`retrieval/fast_rag.py`, `prompts.py`).
-- **Evidence-Based Quality Meter**: Evaluates claim-level evidence support, retrieval relevance, question relevance, and citation coverage (`evaluation/answer_quality.py`, `evaluation/claim_verifier.py`).
-- **Selective OCR Pipeline**: Detects text-sparse PDF pages with PyMuPDF (`fitz`) and runs Tesseract OCR only where needed, preserving `page_number` and `extraction_method` (`document_processing/`).
-- **Conversational Memory**: Combines a token-aware recent window, periodic summarization, and semantic retrieval of older turns (`memory/`).
-- **Multi-User Isolation & Persistence**: Supports Supabase Auth, PostgreSQL + `pgvector` with Row Level Security (`database/schema.sql`), and private per-user PDF storage (`library/`), with a persistent SQLite/local-disk fallback for local development.
+- **PDF Ingestion:** Extracts text from PDFs and supports scanned pages through selective OCR.
+- **Intelligent Chunking:** Splits extracted content into overlapping chunks while preserving document and page metadata.
+- **Hybrid Retrieval:** Combines dense vector similarity and BM25 keyword search using Reciprocal Rank Fusion.
+- **Reranking:** Reorders retrieved candidates using lexical relevance and retrieval scores.
+- **Context Engineering:** Removes duplicate chunks, adapts retrieval depth, and manages context token budgets.
+- **Grounded Generation:** Uses Google Gemini to generate answers based on retrieved document context.
+- **Source Citations:** Provides filename and page references with citation validation.
+- **Conversational Memory:** Maintains recent context, retrieves relevant older turns, and supports conversation summaries.
+- **Answer Quality Meter:** Estimates evidence support, relevance, citation coverage, and overall answer quality.
+- **Adaptive Answer Depth:** Offers Low, Medium, and High response effort modes.
+- **External Knowledge:** High-effort responses can incorporate external information from DuckDuckGo and Wikipedia, distinguishing it from uploaded-document evidence.
 
----
+## RAG Architecture
 
-## RAG Architecture & Workflow
+IntelliDoc AI follows two main pipelines:
+
+**1. Document Ingestion Pipeline**
 
 ```mermaid
-flowchart LR
-    subgraph Ingestion["Document Ingestion"]
-        PDF["PDF Upload"] --> Ext["Page Text Detection (PyMuPDF)"]
-        Ext -->|Text >= 50 chars| Chunk["Metadata Chunking"]
-        Ext -->|Text < 50 chars| OCR["Tesseract OCR"] --> Chunk
-        Chunk --> Emb["Embeddings (gemini-embedding-2)"] --> Store["Vector & Chunk Store"]
-    end
-
-    subgraph QA["Question Answering"]
-        Q["User Question"] --> RW["Query Rewriting"]
-        RW --> HR["Hybrid Search (Dense + BM25)"]
-        HR --> RR["Reranker & Context Budget"]
-        RR --> LLM["Gemini Generation"]
-        LLM --> Eval["Citation & Claim Evaluation"] --> Ans["Grounded Answer"]
-    end
+flowchart TD
+    A[PDF Upload] --> B[Page-wise Text Extraction]
+    B --> C{Sufficient Text?}
+    C -->|Yes| D[Extracted Text]
+    C -->|No| E[Selective Tesseract OCR]
+    E --> D
+    D --> F[Recursive Character Chunking]
+    F --> G[Attach Metadata]
+    G --> H[Generate Embeddings]
+    H --> I[Store Chunks and Vectors]
 ```
 
-1. **Document Ingestion** (`document_processing/ingestion.py`): Each PDF is inspected page-by-page. Native text is extracted where sufficient; scanned pages are rendered via PyMuPDF and processed with `pytesseract`. Text is split with `RecursiveCharacterTextSplitter` while preserving `user_id`, `document_id`, `source`, `page_number`, `chunk_id`, and `extraction_method`.
-2. **Question Answering** (`retrieval/fast_rag.py`): Follow-up questions are resolved using recent conversation history, matched against the user's scoped chunks via `HybridRetriever`, reranked, and assembled into a token-bounded prompt for Gemini. Every response is scored by `compute_answer_quality`.
+**2. Query and Answer Generation Pipeline**
 
----
+```mermaid
+flowchart TD
+    A[User Question] --> B[Query Processing]
+    B --> C[Hybrid Retrieval]
+    C --> D[Dense Vector Search]
+    C --> E[BM25 Keyword Search]
+    D --> F[Reciprocal Rank Fusion]
+    E --> F
+    F --> G[Lexical Reranking]
+    G --> H[Context Validation and Budgeting]
+    H --> I[Prompt Construction]
+    I --> J[Google Gemini]
+    J --> K[Citation and Evidence Evaluation]
+    K --> L[Grounded Answer]
+```
 
-## Why and How We Implemented RAG
+## How RAG Works in IntelliDoc AI
 
-- **Chunking (`document_processing/chunking.py`)**: Full PDFs exceed optimal retrieval granularity. Splitting into overlapping chunks (`900` chars, `150` overlap) keeps each unit focused while preserving boundary context.
-- **Embeddings & Hybrid Search (`retrieval/hybrid_search.py`)**: Dense embeddings capture semantic meaning, while BM25 captures exact technical terms, acronyms, and identifiers. Combining both via Reciprocal Rank Fusion improves recall on technical PDFs.
-- **Context Grounding & Citations (`prompts.py`, `retrieval/context_builder.py`)**: Passing only reranked, deduplicated chunks to Gemini reduces hallucinations. Application-side `validate_citations` checks that cited filenames and page numbers match actual retrieved chunks.
+| Component | Implementation | Purpose |
+|---|---|---|
+| Text extraction | PyMuPDF | Extracts PDF content page by page |
+| OCR | Tesseract | Processes pages with insufficient native text |
+| Chunking | RecursiveCharacterTextSplitter | Creates manageable, overlapping text segments |
+| Embeddings | Gemini Embedding 2 | Converts text into semantic vectors |
+| Keyword retrieval | BM25 | Finds exact terms, technical keywords, and identifiers |
+| Dense retrieval | Cosine similarity | Retrieves semantically related content |
+| Hybrid ranking | Reciprocal Rank Fusion | Combines dense and sparse rankings |
+| Reranking | Lexical overlap + RRF score | Refines the retrieved candidates |
+| Generation | Gemini 3.5 Flash Lite | Generates answers using retrieved context |
+| Evaluation | Evidence and citation heuristics | Estimates how well answers are supported |
 
----
+**Why hybrid retrieval?**
+
+Dense retrieval is useful for understanding semantic similarity, while BM25 is effective at finding exact technical terms and keywords. Combining both helps retrieve relevant passages even when a question uses terminology different from the source document.
+
+**Why context engineering?**
+
+Retrieving more chunks does not necessarily improve an answer. IntelliDoc AI filters duplicates, adjusts retrieval depth according to question complexity, and applies a context token budget before passing evidence to Gemini.
+
+**Why citations and evaluation?**
+
+Retrieved passages retain their source filename and page metadata. Generated citations are checked against retrieved sources. The quality meter uses evidence overlap, retrieval scores, question relevance, citation coverage, and answer completeness to provide an estimated quality signal—not a guarantee of factual correctness.
 
 ## Technology Stack
 
-| Layer | Technologies |
-| :--- | :--- |
-| **LLM & Embeddings** | Google Gemini (`google_genai:gemini-3.5-flash-lite`), `gemini-embedding-2` |
-| **RAG & Orchestration** | LangChain, `langchain-google-genai`, `rank-bm25`, DeepAgents |
-| **PDF & OCR** | PyMuPDF (`fitz`), `pypdf`, `pytesseract`, Pillow |
-| **Backend API** | FastAPI, Uvicorn |
-| **Frontend** | Next.js 16, React, TypeScript, Tailwind CSS, Framer Motion, Lucide |
-| **Database & Auth** | Supabase (Auth, PostgreSQL, `pgvector`, Storage, RLS) + SQLite local fallback |
-
----
+| Category | Technologies |
+|---|---|
+| LLM | Google Gemini |
+| Embeddings | Gemini Embedding 2 |
+| RAG Framework | LangChain |
+| Retrieval | BM25, Dense Search, RRF |
+| PDF Processing | PyMuPDF, pypdf |
+| OCR | Tesseract, pytesseract |
+| Backend | Python, FastAPI |
+| Frontend | Next.js, React, TypeScript |
+| UI & Motion | Tailwind CSS, Framer Motion |
+| Storage / Auth | SQLite, Supabase integration |
 
 ## Project Structure
 
 ```text
-IntelliDoc AI/
-├── api/server.py                 # FastAPI REST endpoints for auth, library, and chat
-├── auth/                         # Signup, login, password reset, session verification
-├── database/                     # schema.sql (pgvector + RLS), client, repositories
-├── document_processing/          # Page-level extraction, selective OCR, chunking
-├── evaluation/                   # Claim verifier, citation validator, quality meter
-├── library/                      # 10-PDF capacity enforcement, hash deduplication, storage
-├── memory/                       # Token-aware window, summarizer, turn retriever
-├── retrieval/                    # Hybrid search, reranker, context builder, fast_rag
-├── frontend/                     # Next.js + Tailwind + Framer Motion web application
-├── tests/test_intellidoc.py      # Automated pytest suite
-├── config.py                     # Centralized environment configuration
-├── prompts.py                    # Modular RAG, citation, and safety prompts
-└── .env.example                  # Environment variable template
+IntelliDoc-AI/
+├── api/                    # FastAPI endpoints
+├── document_processing/    # PDF extraction, OCR, chunking
+├── retrieval/              # Hybrid search, reranking, RAG pipeline
+├── evaluation/             # Evidence and citation evaluation
+├── memory/                 # Conversation memory
+├── auth/                   # Authentication services
+├── database/               # Data repositories and schema
+├── library/                # Document storage and management
+├── frontend/               # Next.js application
+├── tests/                  # Automated tests
+├── prompts.py              # RAG and generation instructions
+├── config.py               # Application configuration
+└── main.py                 # Streamlit application
 ```
 
----
+## Running Locally
 
-## Local Setup (Windows 11)
+**Prerequisites:** Python 3.13+, Node.js, and a Google Gemini API key.
 
-1. **Clone & create virtual environment**:
-   ```powershell
-   git clone <your-repo-url>
-   cd "IntelliDoc AI"
-   uv sync
-   ```
-2. **Configure environment**:
-   Copy `.env.example` to `.env` and set `GOOGLE_API_KEY` (and `SUPABASE_URL` / `SUPABASE_ANON_KEY` if using Supabase).
-3. **Run the FastAPI backend**:
-   ```powershell
-   .venv\Scripts\uvicorn.exe api.server:app --reload --port 8000
-   ```
-4. **Run the Next.js frontend**:
-   ```powershell
-   cd frontend
-   npm install
-   npm run dev
-   ```
-5. **Run tests**:
-   ```powershell
-   .venv\Scripts\python.exe -m pytest tests/test_intellidoc.py -v
-   ```
+1. Clone the repository:
 
----
+```bash
+git clone https://github.com/dexxtrobeast/IntelliDoc-AI.git
+cd IntelliDoc-AI
+```
 
-## Acknowledgements
+2. Install Python dependencies:
 
-The frontend UI/UX redesign and web development of IntelliDoc AI were carried out with the assistance of **Google Antigravity**. The core project focus remains the design and implementation of the RAG-based document intelligence pipeline.
+```bash
+pip install -r requirements.txt
+```
 
----
+3. Configure your environment variables in `.env`:
+
+```env
+GOOGLE_API_KEY=your_google_api_key
+LLM_MODEL=google_genai:gemini-3.5-flash-lite
+EMBEDDING_MODEL=gemini-embedding-2
+```
+
+4. Start the FastAPI backend:
+
+```bash
+uvicorn api.server:app --reload --port 8000
+```
+
+5. Start the frontend in another terminal:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`.
+
+## UI/UX Development
+
+The frontend UI/UX design and web development were created with the assistance of **Google Antigravity**, using iterative prompts to develop the interface and its interactions.
+
+The core engineering focus of IntelliDoc AI remains its Python-based RAG pipeline, retrieval strategy, context construction, grounded generation, and answer evaluation.
 
 ## Future Improvements
 
-- Cross-encoder reranking model integration for higher precision on complex queries.
-- Automated RAGAS-style evaluation benchmarks over larger multi-document datasets.
-- Streaming token-by-token responses from FastAPI to the Next.js chat composer.
+- Cross-encoder-based reranking.
+- More comprehensive automated RAG evaluation and benchmarking.
+- Improved table and complex-layout extraction.
+- Advanced context compression.
+- Streaming responses and retrieval optimization.
+
+---
+
+**Built as a hands-on exploration of Retrieval-Augmented Generation and practical GenAI engineering.**
