@@ -1,113 +1,95 @@
 "use client";
 
-import { motion, useReducedMotion } from "framer-motion";
-import { AlertTriangle, ChevronDown, ShieldCheck } from "lucide-react";
+import { useState } from "react";
+import { ShieldCheck, ChevronDown, AlertTriangle } from "lucide-react";
 import type { QualityMetrics } from "@/lib/api";
-import { cx } from "@/lib/format";
 
-function band(score: number): "success" | "warning" | "danger" {
-  if (score >= 75) return "success";
-  if (score >= 45) return "warning";
-  return "danger";
-}
-
-const DOT_CLASS: Record<"success" | "warning" | "danger", string> = {
-  success: "bg-success",
-  warning: "bg-warning",
-  danger: "bg-danger",
-};
-
-/** Compact, quiet trigger shown in the assistant action row. */
-export function EvidenceBadge({
+export function QualityMeter({
   metrics,
+  dark = true,
   open,
   onToggle,
 }: {
   metrics?: QualityMetrics;
-  open: boolean;
-  onToggle: () => void;
+  dark?: boolean;
+  open?: boolean;
+  onToggle?: () => void;
 }) {
-  if (!metrics || metrics.overall_quality === undefined) return null;
-  const overall = Math.round(metrics.overall_quality);
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-expanded={open}
-      className={cx(
-        "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-colors duration-150",
-        open
-          ? "border-line-strong bg-surface2 text-ink"
-          : "border-line bg-surface text-muted hover:border-line-strong hover:text-ink"
-      )}
-      title="Estimated evidence quality — click for the breakdown"
-    >
-      <span className={cx("h-1.5 w-1.5 rounded-full", DOT_CLASS[band(overall)])} aria-hidden="true" />
-      <span>Evidence</span>
-      <span className="tabular-nums text-ink">{overall}%</span>
-      <ChevronDown
-        className={cx("h-3 w-3 text-faint transition-transform duration-200", open && "rotate-180")}
-        aria-hidden="true"
-      />
-    </button>
-  );
-}
+  const [internalOpen, setInternalOpen] = useState(false);
+  const expanded = open !== undefined ? open : internalOpen;
+  const toggle = onToggle ?? (() => setInternalOpen((v) => !v));
 
-/** Expandable breakdown of the real evaluation metrics returned by the RAG backend. */
-export function QualityMeter({ metrics }: { metrics?: QualityMetrics }) {
-  const reduce = useReducedMotion();
   if (!metrics || metrics.overall_quality === undefined) return null;
 
-  const bars = [
-    { label: "Evidence support", value: metrics.evidence_confidence },
-    { label: "Question relevance", value: metrics.question_relevance },
-    { label: "Citation coverage", value: metrics.citation_coverage },
-  ];
+  const overall = metrics.overall_quality;
+  const badgeColor =
+    overall >= 75
+      ? "text-emerald-500"
+      : overall >= 45
+      ? "text-amber-500"
+      : "text-rose-500";
 
   return (
-    <div className="w-full max-w-xl rounded-xl border border-line bg-surface p-4">
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <span className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
-          <ShieldCheck className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
-          Estimated evidence quality
-        </span>
-        <span className="text-sm font-semibold tabular-nums text-ink">
-          {Math.round(metrics.overall_quality)}%
-        </span>
-      </div>
+    <div className="mt-2.5">
+      <button
+        type="button"
+        onClick={toggle}
+        className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+          dark
+            ? "border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200"
+            : "border-zinc-200 bg-zinc-100 text-zinc-600 hover:text-zinc-900"
+        }`}
+      >
+        <ShieldCheck className={`h-3.5 w-3.5 ${badgeColor}`} />
+        <span>Evidence Quality</span>
+        <span className={`font-semibold tabular-nums ${badgeColor}`}>{overall}%</span>
+        <ChevronDown
+          className={`h-3 w-3 transition-transform ${expanded ? "rotate-180" : ""}`}
+        />
+      </button>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        {bars.map((b, i) => (
-          <div key={b.label}>
-            <div className="mb-1.5 flex items-baseline justify-between gap-2">
-              <span className="text-[11.5px] text-muted">{b.label}</span>
-              <span className="text-[11.5px] font-medium tabular-nums text-ink">
-                {Math.round(b.value)}%
-              </span>
-            </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-surface2">
-              <motion.div
-                initial={{ width: reduce ? `${Math.min(100, Math.max(0, b.value))}%` : 0 }}
-                animate={{ width: `${Math.min(100, Math.max(0, b.value))}%` }}
-                transition={{ duration: reduce ? 0 : 0.55, delay: reduce ? 0 : 0.05 * i, ease: [0.22, 1, 0.36, 1] }}
-                className="h-full rounded-full bg-accent"
-              />
-            </div>
+      {expanded && (
+        <div
+          className={`mt-2 rounded-xl border p-3 text-[11px] space-y-2 ${
+            dark
+              ? "border-zinc-800/80 bg-zinc-900/50 text-zinc-300"
+              : "border-zinc-200 bg-zinc-50 text-zinc-700"
+          }`}
+        >
+          <div className="grid grid-cols-3 gap-3">
+            {[
+              { label: "Evidence", value: metrics.evidence_confidence },
+              { label: "Relevance", value: metrics.question_relevance },
+              { label: "Citations", value: metrics.citation_coverage },
+            ].map((item) => (
+              <div key={item.label} className="space-y-1">
+                <div className="flex justify-between">
+                  <span className="opacity-70">{item.label}</span>
+                  <span className="font-semibold tabular-nums">{item.value}%</span>
+                </div>
+                <div
+                  className={`h-1 w-full overflow-hidden rounded-full ${
+                    dark ? "bg-zinc-800" : "bg-zinc-200"
+                  }`}
+                >
+                  <div
+                    className="h-full rounded-full bg-emerald-500"
+                    style={{ width: `${Math.min(100, Math.max(0, item.value))}%` }}
+                  />
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-
-      {metrics.warning && (
-        <p className="mt-3 flex items-start gap-1.5 text-[12px] leading-relaxed text-warning">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{metrics.warning}</span>
-        </p>
+          {metrics.warning && (
+            <div className="flex items-center gap-1.5 text-amber-500">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>{metrics.warning}</span>
+            </div>
+          )}
+        </div>
       )}
-
-      <p className="mt-3 text-[11px] leading-relaxed text-faint">
-        Reflects retrieved chunk support and citation validity — not a guarantee of factual
-        accuracy.
-      </p>
     </div>
   );
 }
+
+export const EvidenceBadge = QualityMeter;

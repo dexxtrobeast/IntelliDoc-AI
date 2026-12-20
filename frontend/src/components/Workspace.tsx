@@ -11,10 +11,12 @@ import {
   List,
   Menu,
   MessageSquare,
+  Moon,
   Plus,
   Search,
   Send,
   Sparkles,
+  Sun,
   Trash2,
   Upload,
   X,
@@ -29,6 +31,7 @@ import { QualityMeter } from "@/components/QualityMeter";
 import { PipelinePanel } from "@/components/PipelinePanel";
 
 export function Workspace({ sessionId }: { sessionId: string }) {
+  const [dark, setDark] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [docs, setDocs] = useState<DocumentItem[]>([]);
   const [maxPdfs, setMaxPdfs] = useState(5);
@@ -180,7 +183,11 @@ export function Workspace({ sessionId }: { sessionId: string }) {
   };
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#070b0a] text-zinc-100">
+    <div
+      className={`flex h-screen overflow-hidden transition-colors ${
+        dark ? "bg-[#070b0a] text-zinc-100" : "bg-zinc-50 text-zinc-900"
+      }`}
+    >
       <AnimatePresence initial={false}>
         {sidebarOpen && (
           <motion.aside
@@ -391,12 +398,20 @@ export function Workspace({ sessionId }: { sessionId: string }) {
               <Menu className="h-5 w-5" />
             </button>
             <div>
-              <h2 className="text-sm font-semibold text-white">Document Intelligence Workspace</h2>
-              <p className="text-[11px] text-zinc-400">
+              <h2 className="text-sm font-semibold">Document Intelligence Workspace</h2>
+              <p className="text-[11px] opacity-60">
                 {selectedDocIds.length} of {docs.length} PDFs active · Effort: {effort}
               </p>
             </div>
           </div>
+          <button
+            onClick={() => setDark((d) => !d)}
+            className="rounded-lg p-2 opacity-75 hover:opacity-100 transition-opacity"
+            aria-label="Toggle Light/Dark Mode"
+            title="Toggle Light/Dark Mode"
+          >
+            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
         </header>
 
         <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
@@ -465,7 +480,7 @@ export function Workspace({ sessionId }: { sessionId: string }) {
                 </div>
                 {m.role === "assistant" && (
                   <>
-                    <QualityMeter metrics={m.answer_quality_metrics} />
+                    <QualityMeter metrics={m.answer_quality_metrics} dark={dark} />
                     <PipelinePanel latency={m.latency_ms} />
                   </>
                 )}
