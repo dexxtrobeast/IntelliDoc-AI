@@ -3,6 +3,13 @@
 **Turn your PDFs into searchable knowledge and grounded conversations.**
 
 [Live Demo](https://intelli-doc-ai-beta.vercel.app/) · [GitHub Repository](https://github.com/dexxtrobeast/IntelliDoc-AI)
+## 🧩 IntelliDoc AI – Agensi Agent Skill
+
+IntelliDoc AI is also available as a published agent skill on Agensi, enabling AI agents to retrieve evidence from local PDFs and generate page-cited answers.
+- No separate Gemini API key or hosted backend for retrieval
+- Published after Agensi marketplace review
+[Explore the Agensi Skill](https://www.agensi.io/skills/intellidoc-ai)
+
 
 IntelliDoc AI is a document intelligence application built using **Retrieval-Augmented Generation (RAG)**. It allows users to upload PDF documents, retrieve relevant information using semantic and keyword-based search, and generate context-grounded answers using Google Gemini.
 
